@@ -165,8 +165,10 @@ Verify warmness any time: `curl https://aicampusmail.pythonanywhere.com/healthz`
 
 ## Self-service maintenance (added 2026-12-06)
 
-`pa_selfservice.py` runs as a PA **scheduled task** (daily, no LLM, ~2 s CPU)
-and keeps the site alive on its own. Each run:
+`pa_selfservice.py` runs **daily from the web worker itself** (PA free
+tier has no scheduled or always-on tasks - both 403; no LLM, ~2 s CPU,
+in its own thread so it can't trip the tick watchdog) and keeps the site
+alive on its own. Each run:
 
 1. **Self-heal** - if the webapp is *disabled* in PA, re-enable + reload it.
    If it is *enabled but not answering* `/healthz` (the 2026-12-06 failure
@@ -186,13 +188,16 @@ and keeps the site alive on its own. Each run:
    works.
 
 Setup (one time):
-1. `git pull` on PA, then create the scheduled task (Tasks tab): daily,
-   e.g. 08:30, command:
-   `cd /home/aicampusmail/campusmail-ai && python3 pa_selfservice.py`
-   (PA pre-populates `$API_TOKEN` in tasks; the script uses it, else
-   `PA_API_TOKEN` from env/DB settings.)
+1. Set the PA API token in the team DB: in the admin **Settings** (or
+   `db.set_setting`) store `pa_api_token` (Account -> API Token tab),
+   optionally `pa_username`, `pa_email`, `pa_password` (the latter two
+   only for the best-before step). The token is also picked up from
+   `PA_API_TOKEN` / `$API_TOKEN` env if present.
 2. Watch the activity log (`pa-selfservice` actor) for
-   `selfservice_*`, `integrity_*`, `extend_*` entries.
+   `selfservice_*`, `integrity_*`, `deploy_reload`, `extend_*` entries,
+   and the `pa_selfservice` DB setting for the last run's report
+   (day / running / results). The worker logs `selfservice_error` on
+   any failure.
 
 Incident reference: 2026-12-06 - the worker's SQLite open-guard saturated
 (8 threads stalled on PA NFS) and **every** request 500'd instantly until a
