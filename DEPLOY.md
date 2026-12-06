@@ -100,7 +100,45 @@ Quick manual trigger of one tick (no reset): `POST /api/admin/sync/force`.
 Google sign-in. It is for throwaway local instances only - **never set it on
 the deployed PA web app** (Web tab -> environment variables).
 
+## Protection against worker starvation (added 2026-12-06)
+
+Incident 2026-12-04: a Gmail `403 rateLimitExceeded` storm made the in-process
+scheduler retry in tight loops and burn the PA free-tier daily CPU quota
+(100 s/day, shared by web + scheduler). PA then throttled the entire process
+to ~0 CPU and the public site 502'd for **16.5 h** until the quota reset.
+
+The code now makes that class of incident structurally impossible:
+
+1. **Gmail circuit breaker** (`gmail_client.GmailBreaker`) - any 403/429
+   (`rateLimitExceeded`/`quotaExceeded`) from Gmail stands **all** Gmail
+   polling (replies/reads/bounces) down for 30 min (`CAMPUSMAIL_GMAIL_COOLDOWN_S`).
+   No tight retry loops; the next tick re-checks the same mails, nothing is lost.
+2. **No silent library retries** - `get_service(..., num_retries=0)`; the
+   `googleapiclient` retry amplifier is off. `send_with_retry` keeps its own
+   explicit, bounded (4-attempt) retry, also breaker-aware.
+3. **Hard socket timeouts** - every Gmail API call runs on `httplib2.Http(timeout=30)`
+   and token refreshes on a 20 s `requests` adapter. A stuck TCP connect can
+   no longer hold a thread (or the GIL) for hours.
+4. **Daily CPU budget** (`CAMPUSMAIL_CPU_BUDGET_S`, default 90 s of the 100 s
+   quota) - on PA, once the worker process has used its share of the day's
+   CPU, Gmail polling pauses until the next UTC day (exactly when the quota
+   resets). Sends are never gated - they stay business-critical. The
+   baseline is reset automatically on every worker respawn.
+5. **Tick watchdog** (`CAMPUSMAIL_TICK_DEADLINE_S`, default 120 s) - a
+   background thread force-exits the process if a scheduler tick outlives its
+   deadline (hung API call, deadlocked DB write, ...). On PA the uWSGI master
+   respawns the worker in seconds, so the site self-heals instead of
+   502-ing for hours.
+
+Monitor it:
+- `curl https://aicampusmail.pythonanywhere.com/healthz` now includes
+  `gmail_polling`, `gmail_breaker` and `cpu` (budget) without auth.
+- Settings -> (admin) `GET /api/scheduler/status` for the full guard state.
+- Activity log entries: `tick_hang_detected`, `worker_respawned`,
+  `cpu_budget_paused`.
+
 ## Keep-alive (no more cold starts)
+
 
 The PA free-tier worker is recycled when idle, so the first visit after quiet
 periods waits out a worker start (can be minutes). A Supabase cron job pings

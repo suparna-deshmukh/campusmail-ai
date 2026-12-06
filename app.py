@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import resource
 import urllib.parse
 import urllib.request
 from contextvars import ContextVar
@@ -310,7 +311,15 @@ WORKER_STARTED_AT = time.time()
 
 @app.route("/healthz", methods=["GET", "POST"])
 def healthz():
-    return jsonify({"ok": True, "uptime_s": int(time.time() - WORKER_STARTED_AT)})
+    """Liveness + guard state (no auth, no DB): the breaker fields let an
+    external monitor see when Gmail polling has stood down or the CPU budget
+    is exhausted, without a signed-in session."""
+    out = {"ok": True, "uptime_s": int(time.time() - WORKER_STARTED_AT),
+           "gmail_polling": gmail_client.gmail_polling_allowed(),
+           "gmail_breaker": gmail_client.GmailBreaker.state()}
+    if ON_PA:
+        out["cpu"] = gmail_client.cpu_budget_status()
+    return jsonify(out)
 
 
 def google_login_ready():
@@ -2080,6 +2089,8 @@ def sends_today():
 
 def replies_tick():
     """Poll inboxes for replies to sent mails (needs the readonly scope).
+    Skipped entirely while the Gmail breaker is open or the daily CPU budget
+    is exhausted - the pollers must never be able to starve the web worker.
     Reply-checking starts 1h after send (a reply can only exist once the
     mail was delivered, so there is no reason to wait out the 72h delivery
     verification window - that window still governs "in-flight" delivery
@@ -2092,6 +2103,8 @@ def replies_tick():
     # a reply proves delivery, so detect replies promptly: start checking after a
     # short 1h grace post-send. (The delivery_verify_hours window still governs
     # "in-flight" delivery analytics in the reports SQL, not reply detection.)
+    if not gmail_client.gmail_polling_allowed():
+        return
     min_age = (datetime.utcnow() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
     recent_cut = (datetime.utcnow() - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
     base_where = ("status='sent' AND message_id != '' "
@@ -2130,6 +2143,7 @@ def replies_tick():
         try:
             found = gmail_client.check_replies(acct, pairs)
         except Exception as e:
+            gmail_client.gmail_error_hook(e)
             db.log_activity("reply_poll_error", str(e)[:200], "scheduler")
             continue
         if not found:
@@ -2163,6 +2177,8 @@ def reads_tick():
     Bounced mails never count as read. The Read stage also covers future
     opens via the tracking pixel; this keeps the number honest for mails sent
     before pixels were on. Runs every 7.5 min, like bounces."""
+    if not gmail_client.gmail_polling_allowed():
+        return
     c = db.conn()
     # A) reply => read
     n = c.execute(
@@ -2194,6 +2210,7 @@ def reads_tick():
             r = svc.users().messages().list(
                 userId="me", q="is:inbox newer_than:45d", maxResults=150).execute()
         except Exception as e:
+            gmail_client.gmail_error_hook(e)
             db.log_activity("read_poll_error", str(e)[:150], "scheduler", throttle=3600)
             continue
         for m in r.get("messages", []):
@@ -2204,7 +2221,8 @@ def reads_tick():
                     userId="me", id=m["id"], format="metadata").execute()
                 h = {x.get("name", "").lower(): x.get("value", "")
                      for x in msg.get("payload", {}).get("headers", [])}
-            except Exception:
+            except Exception as e:
+                gmail_client.gmail_error_hook(e)
                 continue
             frm_raw = (h.get("from") or "").lower()
             ma = from_addr_re.search(frm_raw)
@@ -2249,6 +2267,8 @@ def bounces_tick():
     retries end (final DSN or the verification window).
     State is mirrored to the cloud relay so every instance shows the same
     analytics."""
+    if not gmail_client.gmail_polling_allowed():
+        return
     c = db.conn()
     accts = [dict(r) for r in c.execute("SELECT id FROM gmail_accounts").fetchall()]
     c.close()
@@ -2258,6 +2278,7 @@ def bounces_tick():
         try:
             notices = gmail_client.list_bounce_notices(a["id"], limit=100)
         except Exception as e:
+            gmail_client.gmail_error_hook(e)
             db.log_activity("bounce_poll_error", str(e)[:200], "scheduler", throttle=1800)
             continue
         if not notices:
@@ -2708,19 +2729,94 @@ def scheduler_tick():
             SCHEDULER_STATE["last_error"] = str(e)[:200]
 
 
+TICK_DEADLINE_S = float(os.environ.get("CAMPUSMAIL_TICK_DEADLINE_S", 120))
+_TICK_WATCHDOG = {"deadline": 0.0, "pid": os.getpid()}
+_last_budget_log = 0.0
+
+
+def _tick_watchdog():
+    """Per-tick watchdog bookkeeping. Runs at the start of every tick and
+    (from a daemon thread, see bootstrap) every 5 s in the background.
+
+    Two jobs:
+      * respawn bookkeeping - when the uWSGI worker is restarted (pid
+        change), reset the CPU-budget baseline for the fresh process.
+      * hard deadline - if the previous tick has not returned within
+        TICK_DEADLINE_S (a hung Gmail call, a deadlocked DB write, ...),
+        os._exit(73): on PA the uWSGI master respawns the worker in
+        seconds, so the site self-heals instead of 502-ing for hours.
+        This is the last resort; socket timeouts + the Gmail breaker are
+        the primary defences."""
+    global _last_budget_log
+    if os.getpid() != _TICK_WATCHDOG["pid"]:
+        _TICK_WATCHDOG["pid"] = os.getpid()
+        _TICK_WATCHDOG["deadline"] = 0.0
+        try:
+            _day = datetime.utcnow().strftime("%Y-%m-%d")
+            db.set_setting("cpu_budget_day",
+                           json.dumps({"day": _day,
+                                       "base": resource.getrusage(resource.RUSAGE_SELF).ru_utime}))
+            db.log_activity("worker_respawned", "new worker pid " + str(os.getpid()), "system")
+        except Exception:
+            pass
+    _check_tick_deadline()
+    st = gmail_client.cpu_budget_status()
+    if st["exhausted"] and time.time() - _last_budget_log > 3600:
+        _last_budget_log = time.time()
+        try:
+            db.log_activity("cpu_budget_paused",
+                            "scheduler Gmail work paused: %ss CPU used of %ss budget for %s"
+                            % (st["used_s"], int(st["budget_s"]), st["day"]), "system")
+        except Exception:
+            pass
+
+
+def _check_tick_deadline():
+    if _TICK_WATCHDOG["deadline"] and time.time() > _TICK_WATCHDOG["deadline"]:
+        try:
+            db.log_activity("tick_hang_detected",
+                            "tick exceeded %ss; exiting so the process respawns"
+                            % int(TICK_DEADLINE_S), "system")
+        except Exception:
+            pass
+        os._exit(73)
+
+
+def _watchdog_loop():
+    """Background thread: the deadline check must run even while a tick is
+    hung (a hung tick can never check itself)."""
+    while SCHEDULER_STATE["running"]:
+        time.sleep(5)
+        try:
+            _tick_watchdog()
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+
+
+def _run_tick_with_deadline():
+    _tick_watchdog()
+    _TICK_WATCHDOG["deadline"] = time.time() + TICK_DEADLINE_S
+    try:
+        scheduler_tick()
+    finally:
+        _TICK_WATCHDOG["deadline"] = 0.0
+
+
 def scheduler_loop():
     import sync_relay
     while SCHEDULER_STATE["running"]:
         try:
             filestore.reset_tenant()
-            scheduler_tick()
+            _run_tick_with_deadline()
             if WORKSPACES_DIR.exists():
                 for ws_db in sorted(WORKSPACES_DIR.glob("*.db")):
                     key = ws_db.stem
                     wdir = WORKSPACES_DIR / key
                     with db.tenant(ws_db):
                         filestore.set_tenant(wdir / "attachments", wdir / "images", "ws/" + key)
-                        scheduler_tick()
+                        _run_tick_with_deadline()
         except Exception as e:
             SCHEDULER_STATE["last_error"] = str(e)[:200]
         try:
@@ -2737,10 +2833,22 @@ def scheduler_loop():
 @login_required
 def api_scheduler_trigger():
     try:
-        scheduler_tick()
+        _run_tick_with_deadline()
         return jsonify({"ok": True, "triggered": True})
     except Exception as e:
         return api_err(str(e))
+
+
+@app.route("/api/scheduler/status")
+@login_required
+def api_scheduler_status():
+    """Guard status for the PA CPU-starvation incident (2026-12-04): Gmail
+    breaker, daily CPU budget, and the tick watchdog. Read-only."""
+    return jsonify({"ok": True, "gmail": gmail_client.gmail_polling_allowed(),
+                    "breaker": gmail_client.GmailBreaker.state(),
+                    "cpu": gmail_client.cpu_budget_status(),
+                    "tick_deadline_s": TICK_DEADLINE_S,
+                    "scheduler": SCHEDULER_STATE})
 
 
 # ---------------- settings ----------------
@@ -4150,6 +4258,7 @@ def bootstrap():
     db.init_db()
     app.secret_key = db.app_secret()
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=_watchdog_loop, daemon=True).start()
 
 
 def main():

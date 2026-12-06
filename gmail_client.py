@@ -5,15 +5,148 @@ Client secret: pasted in Settings (stored in DB), or client_secret.json file.
 """
 import base64
 import json
+import os
 import re
+import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import db
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.compose",
          "https://www.googleapis.com/auth/gmail.readonly"]
 REDIRECT_URI = "http://localhost:5001/api/auth/callback"
+
+# ---------------------------------------------------------------------------
+# PA free-tier protection (incident 2026-12-04: site 502 for 16.5 h)
+#
+# PythonAnywhere free tier = ONE uWSGI worker (1 CPU core) plus a *daily* CPU
+# quota (100 s/day) shared by the web server and the in-process scheduler.
+# A Gmail rate-limit storm (403 rateLimitExceeded) made the scheduler retry in
+# tight loops, burned the whole daily quota, and PA throttled the entire
+# process to ~0 CPU until the next day's reset - the public site 502'd for
+# 16.5 h. The guards below make that structurally impossible:
+#
+#   1. GmailBreaker - a 403/429 from Gmail pauses ALL Gmail polling for
+#      GMAIL_COOLDOWN_S. No tight retry loop; nothing is lost (the next tick
+#      re-checks the same mails).
+#   2. CPU budget - once this process has used its share of the daily quota
+#      (CPU_BUDGET_S of the 100 s/day; the web path keeps the rest), Gmail
+#      polling stands down until the next UTC day, which is also when the
+#      quota resets. Sends are NOT gated - they stay business-critical.
+#   3. Timeouts below give every Gmail call a hard socket timeout, so a stuck
+#      network call can no longer hold a thread (or the GIL) for hours.
+#   4. num_retries=0 stops the googleapiclient library's own silent retry
+#      loop (it amplified every 403 storm by an order of magnitude).
+# ---------------------------------------------------------------------------
+GMAIL_COOLDOWN_S = int(os.environ.get("CAMPUSMAIL_GMAIL_COOLDOWN_S", 1800))
+CPU_BUDGET_S = float(os.environ.get("CAMPUSMAIL_CPU_BUDGET_S", 90))
+# PA sets PYTHONANYWHERE_USERNAME in web-app envs; /home/<user> is the PA home.
+_ON_PA_HOST = (os.environ.get("PYTHONANYWHERE_USERNAME") is not None
+               or str(Path(__file__)).startswith("/home/"))
+
+_BK = {"until": 0.0, "reason": ""}
+
+
+class GmailBreaker:
+    """Tripwire shared by every Gmail poller (replies/bounces/reads/sends)."""
+
+    @staticmethod
+    def is_open():
+        return time.time() < _BK["until"]
+
+    @staticmethod
+    def open(reason="", until=None):
+        _BK["reason"] = (reason or "rate limited")[:80]
+        _BK["until"] = float(until if until is not None else time.time() + GMAIL_COOLDOWN_S)
+
+    @staticmethod
+    def note_rate_limited(reason=""):
+        GmailBreaker.open(reason)
+
+    @staticmethod
+    def reset():
+        _BK["until"] = 0.0
+        _BK["reason"] = ""
+
+    @staticmethod
+    def state():
+        remain = max(0, int(_BK["until"] - time.time()))
+        return {"cool_down_s": remain, "reason": _BK["reason"] if remain else ""}
+
+
+def _next_utc_midnight_ts():
+    return (datetime.utcnow().replace(hour=23, minute=59, second=50)
+            + timedelta(days=1)).timestamp()
+
+
+def cpu_budget_status():
+    """CPU seconds used this UTC day vs the scheduler's share of PA's
+    100 s/day quota. Non-PA hosts have no quota: budget 0 = unlimited."""
+    day = datetime.utcnow().strftime("%Y-%m-%d")
+    used, exhausted = 0.0, False
+    if _ON_PA_HOST:
+        try:
+            import resource
+            total = resource.getrusage(resource.RUSAGE_SELF).ru_utime
+        except Exception:
+            total = None
+        if total is not None:
+            try:
+                rec = json.loads(db.get_setting("cpu_budget_day", "") or "{}")
+            except Exception:
+                rec = {}
+            if rec.get("day") != day:
+                rec = {"day": day, "base": total}
+                db.set_setting("cpu_budget_day", json.dumps(rec))
+            used = max(0.0, total - float(rec.get("base") or 0.0))
+            exhausted = used >= CPU_BUDGET_S
+    return {"day": day, "used_s": round(used, 1),
+            "budget_s": CPU_BUDGET_S if _ON_PA_HOST else 0.0, "exhausted": exhausted}
+
+
+def gmail_polling_allowed():
+    """Gate for every Gmail *poll* (not sends). Open breaker or exhausted
+    CPU budget -> False; the poller then does zero API work this tick."""
+    if GmailBreaker.is_open():
+        return False
+    if not _ON_PA_HOST:
+        return True
+    st = cpu_budget_status()
+    if st["exhausted"]:
+        GmailBreaker.open("cpu budget %ss reached for %s" % (int(CPU_BUDGET_S), st["day"]),
+                          until=_next_utc_midnight_ts())
+    return not GmailBreaker.is_open()
+
+
+def gmail_error_hook(exc):
+    """Feed a Gmail API exception into the breaker. Only rate-limit/quota
+    errors trip it - auth or network errors must not stand polling down."""
+    status = None
+    try:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+    except Exception:
+        pass
+    msg = str(exc)
+    if status in (403, 429) or "rateLimitExceeded" in msg or "quotaExceeded" in msg:
+        GmailBreaker.note_rate_limited(msg[:80])
+
+
+class _TimeoutRequest:
+    """google-auth refresh-call adapter with a hard timeout: token refresh
+    can no longer block forever on a half-open TCP connection."""
+
+    def __init__(self, timeout=20):
+        import requests
+        self._session = requests.Session()
+        self._timeout = timeout
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+        return self._session.request(url, method, data=body, headers=headers,
+                                     timeout=timeout if timeout is not None else self._timeout,
+                                     **kwargs)
 
 
 def _client_secret_path():
@@ -128,8 +261,7 @@ def _creds_from(account_id):
                     client_id=d.get("client_id"), client_secret=d.get("client_secret"),
                     refresh_token=d.get("refresh_token"), expiry=expiry)
     if c.expired and c.refresh_token:
-        from google.auth.transport.requests import Request
-        c.refresh(Request())
+        c.refresh(_TimeoutRequest(20))
         d["token"] = c.token
         if c.expiry:
             d["expiry"] = c.expiry.isoformat()
@@ -137,9 +269,15 @@ def _creds_from(account_id):
     return c
 
 
-def get_service(account_id):
+def get_service(account_id, num_retries=0):
+    """Build a Gmail service. Hard 30 s socket timeout on every call and
+    num_retries=0: a stuck call dies in seconds (caller handles the error),
+    and the library no longer amplifies rate-limit storms with its own
+    retry loop. send_with_retry keeps its own explicit, bounded retries."""
     from googleapiclient.discovery import build
-    return build("gmail", "v1", credentials=_creds_from(account_id))
+    import httplib2
+    return build("gmail", "v1", credentials=_creds_from(account_id),
+                 http=httplib2.Http(timeout=30), num_retries=num_retries)
 
 
 def current_email(account_id):
@@ -274,10 +412,12 @@ def send_with_retry(account_id, to_addr, subject, body_html, attachments=None, c
                                 in_reply_to=in_reply_to, references=references)
         except HttpError as e:
             last = e
-            if e.resp.status in (403, 429) and attempt < 3:
-                time.sleep(5 * (attempt + 1))
-            else:
-                raise
+            if e.resp.status in (403, 429):
+                gmail_error_hook(e)
+                if attempt < 3:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+            raise
     raise last
 
 
@@ -288,7 +428,8 @@ def _headers_of(svc, msg_id):
                                           format="metadata").execute()
         return {h.get("name", "").lower(): h.get("value", "")
                 for h in meta.get("payload", {}).get("headers", [])}
-    except Exception:
+    except Exception as e:
+        gmail_error_hook(e)
         return {}
 
 
@@ -336,6 +477,8 @@ def check_replies(account_id, pairs):
     reply counter stayed at 0). Reliable detection: pull the recent mail from
     the recipient, then match the sent Message-Id against each header on the
     client side. Recipient-scoped queries keep the volume small."""
+    if not gmail_polling_allowed():
+        return {}
     import time
     svc = get_service(account_id)
     found = {}
@@ -354,7 +497,8 @@ def check_replies(account_id, pairs):
             try:
                 r = svc.users().messages().list(userId="me", q=q,
                                                 labelIds=label, maxResults=50).execute()
-            except Exception:
+            except Exception as e:
+                gmail_error_hook(e)
                 break
             for m in r.get("messages", []):
                 h = _headers_of(svc, m["id"])
@@ -417,6 +561,8 @@ def _dsn_text(msg):
 def list_bounce_notices(account_id, limit=30):
     """Fetch delivery-failure notifications from this account's inbox.
     Returns a list of {message_id, subject, text}."""
+    if not gmail_polling_allowed():
+        return []
     import time
     svc = get_service(account_id)
     r = svc.users().messages().list(userId="me", q=BOUNCE_QUERY, maxResults=limit).execute()
@@ -424,7 +570,8 @@ def list_bounce_notices(account_id, limit=30):
     for m in r.get("messages", []):
         try:
             msg = svc.users().messages().get(userId="me", id=m["id"], format="full").execute()
-        except Exception:
+        except Exception as e:
+            gmail_error_hook(e)
             continue
         headers = {h.get("name", "").lower(): h.get("value", "")
                    for h in (msg.get("payload") or {}).get("headers", [])}
