@@ -368,6 +368,10 @@ def account_token_json(account_id):
 # fast and the worker stays free instead of wedging the whole site.
 CONNECT_TIMEOUT_S = 10
 QUERY_TIMEOUT_S = 20
+# If the DB is still bricked after this many consecutive failed opens, the
+# worker opts itself out (os._exit) so the uWSGI master respawns a fresh
+# process with a clean guard - a wedged process must never 500 forever.
+DB_BROKEN_THRESHOLD = 5
 # Gap between progress-handler calls that indicates a statement boundary:
 # an executing statement invokes the callback every ~ms, while Python-level
 # gaps between statements are much larger.
@@ -378,6 +382,8 @@ _PROGRESS_GAP_S = 0.5
 # per-query timeout instead of taking the risk.
 _QUERY_HANDLER_OK = None
 _open_threads = []
+# Consecutive failed opens (saturation/timeout). Reset on any success.
+_failed_opens = 0
 
 
 def _install_query_timeout(c):
@@ -416,7 +422,22 @@ def _install_query_timeout(c):
 
 
 def _connect_guarded(path):
-    if len(_open_threads) >= 8:
+    global _failed_opens
+    # Drop openers that outlived 3x the connect timeout, UNCONDITIONALLY.
+    # On PA's NFS a stalled sqlite open can park its thread for minutes, so
+    # a handful of stale threads would otherwise permanently brick the guard
+    # (2026-12-06 incident: "database open saturated" on every request).
+    # Pruning here lets the guard recover on its own - no reload required.
+    now = time.time()
+    stale = [t for t in _open_threads
+             if t.is_alive() and now - getattr(t, "_start_ts", 0.0) > CONNECT_TIMEOUT_S * 3]
+    if stale:
+        _open_threads[:] = [t for t in _open_threads if t not in stale]
+    # Cap at 5 live openers (was 8): fail the request fast instead of letting
+    # the single web worker's thread pool wedge behind slow storage.
+    stuck = [t for t in _open_threads if t.is_alive()]
+    if len(stuck) >= 5:
+        _failed_opens += 1
         raise TimeoutError("database open saturated (storage slow); retry shortly")
     box = {}
 
@@ -431,15 +452,27 @@ def _connect_guarded(path):
             box["err"] = e
 
     th = threading.Thread(target=opener, daemon=True)
+    th._start_ts = time.time()
     _open_threads.append(th)
     th.start()
     th.join(CONNECT_TIMEOUT_S)
-    _open_threads[:] = [t for t in _open_threads if t.is_alive()]
+    _open_threads[:] = [t for t in _open_threads if t.is_alive() and
+                        time.time() - getattr(t, "_start_ts", 0.0) <= CONNECT_TIMEOUT_S * 3]
     if th.is_alive():
+        _failed_opens += 1
         raise TimeoutError("database open timed out (storage slow); retry shortly")
     if "err" in box:
+        _failed_opens += 1
         raise box["err"]
+    _failed_opens = 0
     return box["conn"]
+
+
+def db_bricked():
+    """True when consecutive DB opens have failed so often that this worker
+    process is likely permanently wedged (stalled NFS openers). The app's
+    watchdog uses this to opt the process out so it gets respawned."""
+    return _failed_opens >= DB_BROKEN_THRESHOLD
 
 
 def conn():

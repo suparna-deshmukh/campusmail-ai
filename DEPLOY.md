@@ -162,3 +162,41 @@ ORDER BY start_time DESC LIMIT 10;
 Verify warmness any time: `curl https://aicampusmail.pythonanywhere.com/healthz`
 - `uptime_s` growing between two calls a few minutes apart = worker stayed up.
 - To stop: `SELECT cron.unschedule('pa-keepalive');`
+
+## Self-service maintenance (added 2026-12-06)
+
+`pa_selfservice.py` runs as a PA **scheduled task** (daily, no LLM, ~2 s CPU)
+and keeps the site alive on its own. Each run:
+
+1. **Self-heal** - if the webapp is *disabled* in PA, re-enable + reload it.
+   If it is *enabled but not answering* `/healthz` (the 2026-12-06 failure
+   mode: uWSGI master dead while PA still reports `enabled: true`, every
+   request 500s/502s and PA's own "Reload" button can fail to restart the
+   stack), it triggers an **API reload**, which reliably brings the stack
+   back. Result shows as `self_heal: ok | reenabled | reloaded_alive | ...`.
+2. **Integrity** - `git pull --ff-only origin redesign` then confirms the
+   deployed tree is clean and matches GitHub. If the pull landed new code
+   it reloads the webapp (deploys it). Hand-edited-on-PA files are flagged
+   in the activity log (`integrity_dirty_tree` / `integrity_head_mismatch`)
+   but never force-reset.
+3. **Best-before** - if the "Run until 1 month from today" expiry is within
+   25 days, it logs into PA headlessly and re-clicks it (the API cannot do
+   this). Requires `PA_EMAIL`/`PA_PASSWORD` in the team DB settings (or
+   env); without them it logs `extend_skipped` and everything else still
+   works.
+
+Setup (one time):
+1. `git pull` on PA, then create the scheduled task (Tasks tab): daily,
+   e.g. 08:30, command:
+   `cd /home/aicampusmail/campusmail-ai && python3 pa_selfservice.py`
+   (PA pre-populates `$API_TOKEN` in tasks; the script uses it, else
+   `PA_API_TOKEN` from env/DB settings.)
+2. Watch the activity log (`pa-selfservice` actor) for
+   `selfservice_*`, `integrity_*`, `extend_*` entries.
+
+Incident reference: 2026-12-06 - the worker's SQLite open-guard saturated
+(8 threads stalled on PA NFS) and **every** request 500'd instantly until a
+reload; PA's UI reload button did not restart the dead uWSGI master. Fixed
+in code (`db.py` now prunes stale openers and the worker opts itself out
+after 5 consecutive failed DB opens so uWSGI respawns it; DB errors return
+503 + Retry-After instead of 500) and covered by this self-heal loop.

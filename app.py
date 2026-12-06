@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import resource
+import sqlite3
 import urllib.parse
 import urllib.request
 from contextvars import ContextVar
@@ -318,8 +319,18 @@ def healthz():
            "gmail_polling": gmail_client.gmail_polling_allowed(),
            "gmail_breaker": gmail_client.GmailBreaker.state()}
     if ON_PA:
-        out["cpu"] = gmail_client.cpu_budget_status()
+        out["cpu"] = gmail_client.cpu_budget_status_nodb()
     return jsonify(out)
+
+
+@app.errorhandler(TimeoutError)
+@app.errorhandler(sqlite3.OperationalError)
+def _db_down(e):
+    """The DB is on PA's NFS and can stall (2026-12-06 incident: a wedged
+    worker 500'd on every request). A 503 with Retry-After tells clients
+    'temporarily unavailable' instead of a bare 500, and the watchdog
+    (below) respawns a bricked worker so it self-heals."""
+    return jsonify({"ok": False, "error": "database temporarily unavailable, retrying shortly"}), 503, {"Retry-After": "5"}
 
 
 def google_login_ready():
@@ -2734,6 +2745,13 @@ _TICK_WATCHDOG = {"deadline": 0.0, "pid": os.getpid()}
 _last_budget_log = 0.0
 
 
+def _DB_BROKEN_COUNT():
+    try:
+        return db._failed_opens
+    except Exception:
+        return -1
+
+
 def _tick_watchdog():
     """Per-tick watchdog bookkeeping. Runs at the start of every tick and
     (from a daemon thread, see bootstrap) every 5 s in the background.
@@ -2751,6 +2769,7 @@ def _tick_watchdog():
     if os.getpid() != _TICK_WATCHDOG["pid"]:
         _TICK_WATCHDOG["pid"] = os.getpid()
         _TICK_WATCHDOG["deadline"] = 0.0
+        gmail_client.reset_cpu_baseline()
         try:
             _day = datetime.utcnow().strftime("%Y-%m-%d")
             db.set_setting("cpu_budget_day",
@@ -2759,6 +2778,19 @@ def _tick_watchdog():
             db.log_activity("worker_respawned", "new worker pid " + str(os.getpid()), "system")
         except Exception:
             pass
+    # A worker whose DB opens keep failing (stalled NFS openers clog the
+    # guard -> "database open saturated" on EVERY request, the 2026-12-06
+    # outage) cannot heal itself: opt out so the uWSGI master respawns a
+    # fresh process with a clean guard.
+    try:
+        if db.db_bricked():
+            db.log_activity("worker_db_bricked",
+                            "%d consecutive failed DB opens; exiting so the process respawns"
+                            % _DB_BROKEN_COUNT(), "system")
+    except Exception:
+        pass
+    if db.db_bricked():
+        os._exit(74)
     _check_tick_deadline()
     st = gmail_client.cpu_budget_status()
     if st["exhausted"] and time.time() - _last_budget_log > 3600:
@@ -4257,6 +4289,7 @@ def api_emails_revert():
 def bootstrap():
     db.init_db()
     app.secret_key = db.app_secret()
+    gmail_client.reset_cpu_baseline()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=_watchdog_loop, daemon=True).start()
 

@@ -26,6 +26,52 @@ def _clean_breaker():
     gmail_client.GmailBreaker.reset()
 
 
+def _fake_opener_thread(start_ts):
+    t = threading.Thread(target=lambda: time.sleep(30), daemon=True)
+    t._start_ts = start_ts
+    t.start()
+    return t
+
+
+def test_saturation_guard_raises_while_threads_stuck(tenant):
+    """5 FRESH openers stuck -> saturated error (fast fail), and the bricked
+    counter climbs so the watchdog can opt the worker out."""
+    db._failed_opens = 0
+    fakes = [_fake_opener_thread(time.time()) for _ in range(5)]
+    db._open_threads[:] = list(fakes)
+    try:
+        with pytest.raises(TimeoutError, match="saturated"):
+            db.conn()
+        assert db._failed_opens == 1
+        for _ in range(db.DB_BROKEN_THRESHOLD - 1):
+            with pytest.raises(TimeoutError, match="saturated"):
+                db.conn()
+        assert db.db_bricked()
+    finally:
+        db._open_threads[:] = []
+        db._failed_opens = 0
+
+
+def test_saturation_guard_recovers_from_stale_threads(tenant):
+    """A stall that outlives 3x CONNECT_TIMEOUT_S is stale: the guard prunes
+    it and a fresh open succeeds - no reload needed (the 2026-12-06
+    outage was 8 stale openers permanently bricking the worker)."""
+    db._failed_opens = 0
+    fakes = [_fake_opener_thread(time.time() - 3 * db.CONNECT_TIMEOUT_S - 5)
+             for _ in range(5)]
+    db._open_threads[:] = list(fakes)
+    try:
+        c = db.conn()
+        c.close()
+        assert db._failed_opens == 0
+        assert not db.db_bricked()
+        assert not [t for t in db._open_threads if t in fakes and t.is_alive()
+                    and t._start_ts < time.time() - 3 * db.CONNECT_TIMEOUT_S]
+    finally:
+        db._open_threads[:] = []
+        db._failed_opens = 0
+
+
 def test_breaker_open_blocks_all_pollers(tenant, monkeypatch):
     """Once Gmail rate-limits us, ALL pollers stand down: zero API calls,
     zero retries, until the cooldown expires."""

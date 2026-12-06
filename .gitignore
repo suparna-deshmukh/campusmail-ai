@@ -20,3 +20,4 @@ campusmail_ai.db
 static/img/guide/
 .supabase/
 .temp/
+.pa_selfservice.env

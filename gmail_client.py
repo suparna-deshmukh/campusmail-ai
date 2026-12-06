@@ -106,6 +106,44 @@ def cpu_budget_status():
     return {"day": day, "used_s": round(used, 1),
             "budget_s": CPU_BUDGET_S if _ON_PA_HOST else 0.0, "exhausted": exhausted}
 
+# In-memory baseline for the DB-free variant (see cpu_budget_status_nodb):
+# set on import and on every worker respawn, so /healthz never needs the DB.
+_MEM_CPU_BASE = None
+
+
+def reset_cpu_baseline():
+    global _MEM_CPU_BASE
+    try:
+        import resource
+        _MEM_CPU_BASE = (datetime.utcnow().strftime("%Y-%m-%d"),
+                         resource.getrusage(resource.RUSAGE_SELF).ru_utime)
+    except Exception:
+        _MEM_CPU_BASE = None
+
+
+reset_cpu_baseline()
+
+
+def cpu_budget_status_nodb():
+    """Like cpu_budget_status() but never touches the database - for the
+    liveness probe. Uses an in-process baseline (reset at boot and on every
+    worker respawn), so it stays accurate across respawns without the DB."""
+    global _MEM_CPU_BASE
+    day = datetime.utcnow().strftime("%Y-%m-%d")
+    used, exhausted = 0.0, False
+    if _ON_PA_HOST:
+        try:
+            import resource
+            total = resource.getrusage(resource.RUSAGE_SELF).ru_utime
+            if _MEM_CPU_BASE is None or _MEM_CPU_BASE[0] != day:
+                _MEM_CPU_BASE = (day, total)
+            used = max(0.0, total - _MEM_CPU_BASE[1])
+            exhausted = used >= CPU_BUDGET_S
+        except Exception:
+            pass
+    return {"day": day, "used_s": round(used, 1),
+            "budget_s": CPU_BUDGET_S if _ON_PA_HOST else 0.0, "exhausted": exhausted}
+
 
 def gmail_polling_allowed():
     """Gate for every Gmail *poll* (not sends). Open breaker or exhausted
