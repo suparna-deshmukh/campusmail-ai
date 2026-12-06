@@ -129,9 +129,13 @@ def webapp_state(cfg):
 
 
 def site_alive(timeout=25):
-    """True when the public site answers /healthz with 200."""
+    """True/False when the public site answers /healthz; None when the
+    check itself failed (network error/timeout) - 'unknown' must NOT
+    trigger a reload, only a definitive bad HTTP status may."""
     status, _, _ = _req("GET", LIVE_URL,
                         {"User-Agent": "campusmail-pa-selfservice"}, timeout=timeout)
+    if status <= 0:
+        return None
     return status == 200
 
 
@@ -156,19 +160,23 @@ def self_heal(cfg):
         _api("POST", "webapps/%s/reload/" % cfg["domain"], cfg)
         _log("selfservice_reenabled", "webapp re-enabled + reloaded")
         return "reenabled"
-    if site_alive():
+    alive = site_alive()
+    if alive is True:
         return "ok"
-    # Enabled on PA's books but not serving: the 2026-12-06 failure mode
-    # (uWSGI master dead, nginx has no upstream -> 502/hang, every request
-    # fails, PA dashboard still says enabled). A reload restarts the whole
-    # server stack; cheap and idempotent.
-    _log("selfservice_dead_site", "site enabled but not answering /healthz - reloading")
+    if alive is None:
+        _log("selfservice_check_unknown", "/healthz check inconclusive (network) - no reload")
+        return "check_inconclusive"
+    # Enabled on PA's books but returning errors: the 2026-12-06 failure
+    # mode (uWSGI master dead while PA still reports enabled=true, every
+    # request 500s/502s and PA's UI reload may not restart the stack). An
+    # API reload restarts the whole server stack; cheap and idempotent.
+    _log("selfservice_dead_site", "site enabled but /healthz returning errors - reloading")
     ok, status, body = reload_webapp(cfg)
     time.sleep(20)
     alive = site_alive()
     _log("selfservice_reload_done",
          "reload_http=%s alive_after=%s" % (status, alive))
-    return "reloaded_alive" if alive else "reload_inconclusive"
+    return "reloaded_alive" if alive is True else "reload_inconclusive"
 
 
 # --------------------------------------------------------------------------
@@ -211,71 +219,88 @@ def github_head(cfg, branch="redesign"):
         return None
 
 
+def _tracked_dirty_match_remote(cfg, remote):
+    """Every dirty *tracked* file already equals its blob in the remote
+    commit? (Untracked files do NOT count as matching - a human's new
+    untracked file is never reconciled away.)"""
+    try:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=BASE, timeout=GIT_TIMEOUT,
+            stderr=subprocess.DEVNULL).decode()
+    except Exception:
+        return False
+    for line in status.splitlines():
+        if not line.strip():
+            continue
+        code, path = line[:2], line[3:].strip()
+        if " " in path:  # renamed
+            path = path.split(" -> ", 1)[-1]
+        if code == "??":
+            return False
+        try:
+            blob = subprocess.check_output(
+                ["git", "ls-tree", remote, "--", path], cwd=BASE,
+                timeout=GIT_TIMEOUT, stderr=subprocess.DEVNULL).decode().strip()
+        except Exception:
+            return False
+        if not blob.strip():
+            return False
+        remote_hash = blob.split()[1]
+        try:
+            local_blob = subprocess.check_output(
+                ["git", "hash-object", path], cwd=BASE,
+                timeout=GIT_TIMEOUT, stderr=subprocess.DEVNULL).decode().strip()
+        except Exception:
+            return False
+        if remote_hash != local_blob:
+            return False
+    return True
+
+
 def check_integrity(cfg, pull=True):
-    """Return (ok, detail). Pulls the pushed commit, then confirms the tree
-    is clean. A dirty tree or a moving HEAD means someone hand-edited files
-    on PA - we log it loudly (we do NOT force-reset live code, that is for
-    a human)."""
+    """Return (ok, detail). Fetch + fast-forward the pushed commit, then
+    confirm the deployed tree is clean and matches GitHub. If the tree is
+    dirty but already matches the remote commit (e.g. files were updated
+    out-of-band by file-upload), reconcile the git ref/index WITHOUT
+    touching content so the tree reads clean. Hand-edited-on-PA files that
+    differ from the remote are flagged but NEVER force-reset."""
     try:
         local_before = git_head()
     except Exception as e:
         _log("integrity_git_error", "rev-parse failed: %r" % e)
         return False, "git error"
+
     if pull:
         try:
+            subprocess.run(["git", "fetch", "origin", "redesign"], cwd=BASE,
+                           timeout=GIT_TIMEOUT, capture_output=True, text=True)
             res = subprocess.run(
                 ["git", "pull", "--ff-only", "origin", "redesign"], cwd=BASE,
                 timeout=GIT_TIMEOUT, capture_output=True, text=True)
             _log("integrity_pull", (res.stdout or res.stderr or "").strip()[-200:])
         except Exception as e:
             _log("integrity_git_error", "pull failed: %r" % e)
-            return False, "pull error"
+
     dirty = git_status_porcelain()
     remote = github_head(cfg)
     local = git_head()
-    if dirty and remote:
-        # If every dirty tracked file already matches the remote blob, the
-        # tree was updated out-of-band (e.g. file upload) - reconcile the git
-        # index without touching any content (reset --soft + checkout of the
-        # remote tree is NOT safe here, so we just sync the index files).
-        try:
-            status = subprocess.run(
-                ["git", "status", "--porcelain"], cwd=BASE, timeout=GIT_TIMEOUT,
-                capture_output=True, text=True).stdout
-            ok_all = True
-            for line in status.splitlines():
-                if not line.strip():
-                    continue
-                code, path = line[:2], line[3:].strip()
-                if code == "??":
-                    ok_all = False
-                    continue
-                blob = subprocess.run(
-                    ["git", "ls-tree", remote, "--", path], cwd=BASE,
-                    timeout=GIT_TIMEOUT, capture_output=True, text=True).stdout
-                if not blob.strip():
-                    ok_all = False
-                    continue
-                remote_hash = blob.split()[1]
-                local_blob = subprocess.run(
-                    ["git", "hash-object", path], cwd=BASE,
-                    timeout=GIT_TIMEOUT, capture_output=True, text=True).stdout.strip()
-                if remote_hash != local_blob:
-                    ok_all = False
-                    break
-            if ok_all:
-                _log("integrity_reconcile",
-                     "dirty tree matches remote %s - re-pointing HEAD (no content change)" % remote[:10])
-                subprocess.run(["git", "update-ref", "refs/heads/%s" % _current_branch(), remote],
-                               cwd=BASE, timeout=GIT_TIMEOUT, check=False)
-                subprocess.run(["git", "read-tree", remote], cwd=BASE,
-                               timeout=GIT_TIMEOUT, check=False)
-                local = git_head()
-        except Exception as e:
-            _log("integrity_reconcile_error", str(e)[:200])
+    if dirty and remote and _tracked_dirty_match_remote(cfg, remote):
+        # Content already equals the remote commit - just move the git ref
+        # and index to agree, so the tree reads clean (no content change).
+        _log("integrity_reconcile",
+             "dirty tree matches remote %s - re-pointing git ref (no content change)"
+             % remote[:10])
+        branch = _current_branch()
+        subprocess.run(["git", "update-ref", "refs/heads/%s" % branch, remote],
+                       cwd=BASE, timeout=GIT_TIMEOUT, check=False)
+        subprocess.run(["git", "read-tree", remote], cwd=BASE,
+                       timeout=GIT_TIMEOUT, check=False)
+        local = git_head()
+        dirty = git_status_porcelain()
+
     if dirty:
         _log("integrity_dirty_tree",
-             "deployed tree has %d uncommitted change(s) after pull:\n%s"
+             "deployed tree has %d uncommitted change(s) after pull: %s"
              % (len(dirty), "\n".join(dirty[:10])))
         return False, "dirty tree"
     if remote and local and remote != local:
@@ -375,7 +400,10 @@ def extend_best_before(cfg):
 # --------------------------------------------------------------------------
 # entrypoint
 # --------------------------------------------------------------------------
-def main():
+def run_self_service():
+    """Run the three maintenance steps; return the report dict. Callable
+    from the web worker's scheduler (free tier has no scheduled tasks) as
+    well as standalone (`python3 pa_selfservice.py`)."""
     cfg = get_config()
     results = {}
     try:
@@ -384,17 +412,14 @@ def main():
         head_before = None
     # 1) keep the site up (self-heal)
     results["self_heal"] = self_heal(cfg)
-    # 2) code integrity (+ pull)
+    # 2) code integrity (+ pull), 2b) deploy-reload if new code landed
     ok, detail = check_integrity(cfg, pull=True)
     results["integrity"] = "ok" if ok else detail
-    # 2b) if the pull landed new code, reload the webapp so the running
-    #     worker picks it up (the pull only happens in THIS process, so a
-    #     reload is what actually deploys it).
     try:
         if head_before and git_head() != head_before:
             _log("deploy_reload", "HEAD moved %s -> %s: reloading webapp"
                  % (head_before[:10], git_head()[:10]))
-            time.sleep(5)  # let the worker's open connections drain
+            time.sleep(5)
             reload_webapp(cfg)
             results["deploy_reload"] = True
     except Exception as e:
@@ -415,8 +440,12 @@ def main():
             results["best_before"]["new_expiry"] = new_exp
     else:
         results["best_before"] = "no expiry in api"
-    report = {"ok": True, "ran_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-              "results": results}
+    return {"ok": True, "ran_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "results": results}
+
+
+def main():
+    report = run_self_service()
     print(json.dumps(report, indent=2))
     try:
         with open(os.path.join(BASE, "pa_selfservice_last.json"), "w") as f:

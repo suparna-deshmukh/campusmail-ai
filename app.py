@@ -2613,12 +2613,69 @@ def _release_due_holds():
     c.close()
 
 
+def _selfservice_worker(tenant_db_path):
+    """Runs in its own thread so a long pull/reload never trips the 120 s
+    tick deadline (the watchdog would otherwise os._exit mid-run). The
+    tenant is a ContextVar, so it must be re-applied in the new thread or
+    the DB calls would silently hit the default team DB."""
+    try:
+        db.set_tenant_db(Path(tenant_db_path))
+    except Exception:
+        pass
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    at = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        db.set_setting("pa_selfservice", json.dumps(
+            {"day": today, "at": at, "running": True}))
+        import pa_selfservice
+        report = pa_selfservice.run_self_service()
+        db.set_setting("pa_selfservice", json.dumps({
+            "day": today, "at": at, "running": False,
+            "results": report.get("results", {})}, default=str))
+    except Exception as e:
+        try:
+            db.log_activity("selfservice_error", str(e)[:200], "system")
+        except Exception:
+            pass
+
+
+def selfservice_tick(force=False):
+    """Daily PA self-service (free tier has no scheduled tasks, so the
+    worker runs it itself): integrity pull (+ deploy-reload), re-enable a
+    disabled webapp, best-before extend. At most once per UTC day (the DB
+    marker survives worker respawns); a stale 'running' marker (previous
+    worker died mid-reload) is retried after 2 h. DB-guarded: if the DB is
+    bricked we skip, and the DB watchdog respawns the worker."""
+    if not (ON_PA or force):
+        return
+    try:
+        rec = json.loads(db.get_setting("pa_selfservice", "") or "{}")
+        today = datetime.utcnow().strftime("%Y-%m-%d")
+        if not force and rec.get("day") == today:
+            if not rec.get("running"):
+                return
+            try:
+                started = datetime.strptime(rec["at"], "%Y-%m-%d %H:%M:%S")
+                if (datetime.utcnow() - started).total_seconds() < 7200:
+                    return
+            except Exception:
+                return
+        threading.Thread(target=_selfservice_worker, daemon=True,
+                         args=(str(db.tenant_db()),)).start()
+    except Exception:
+        pass
+
+
 def scheduler_tick():
     SCHEDULER_STATE["last_tick"] = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         _release_due_holds()
     except Exception as e:
         SCHEDULER_STATE["last_error"] = str(e)[:200]
+    try:
+        selfservice_tick()
+    except Exception as e:
+        SCHEDULER_STATE["last_error"] = "selfservice: " + str(e)[:150]
     if db.get_setting("safe_mode") == "1":
         return
     if _relay_enabled():
