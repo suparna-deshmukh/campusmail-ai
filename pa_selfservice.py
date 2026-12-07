@@ -42,6 +42,26 @@ import urllib.parse
 import urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+def _load_env_file():
+    """KEY=VALUE lines from .pa_selfservice.env next to this file. Real
+    environment variables always win; this file exists because the web
+    worker (unlike PA scheduled tasks) gets no pre-populated API_TOKEN."""
+    try:
+        with open(os.path.join(BASE, ".pa_selfservice.env")) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k and v and not os.environ.get(k):
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_env_file()
 WEBAPP_DOMAIN = os.environ.get("PA_WEBAPP_DOMAIN") or "aicampusmail.pythonanywhere.com"
 PA_HOST = os.environ.get("PA_HOST") or "www.pythonanywhere.com"
 BEST_BEFORE_WINDOW_DAYS = int(os.environ.get("PA_BEST_BEFORE_WINDOW_DAYS", "25"))
@@ -204,6 +224,59 @@ def git_status_porcelain():
     return [l for l in out.splitlines() if l.strip()]
 
 
+def github_raw(cfg, path, sha):
+    """Raw file content at a commit from GitHub (works even when the local
+    git repo is not writable by this process - PA web workers run as a
+    different uid than the console that cloned the repo, so `git fetch`
+    fails there but raw download does not)."""
+    url = "https://raw.githubusercontent.com/%s/%s/%s" % (cfg["github_repo"], sha, path)
+    status, text, _ = _req("GET", url, {"User-Agent": "campusmail-pa-selfservice"})
+    if status != 200:
+        return None
+    return text
+
+
+def remote_tree_files(cfg, sha):
+    """Tracked file list at a commit (via the GitHub trees API)."""
+    api = "https://api.github.com/repos/%s/git/trees/%s" % (cfg["github_repo"], sha)
+    headers = {"Accept": "application/vnd.github+json",
+               "User-Agent": "campusmail-pa-selfservice"}
+    if cfg["github_token"]:
+        headers["Authorization"] = "Bearer %s" % cfg["github_token"]
+    status, text, _ = _req("GET", api, headers)
+    if status != 200:
+        return None
+    try:
+        return [e["path"] for e in json.loads(text).get("tree", [])
+                if e.get("type") == "blob"]
+    except Exception:
+        return None
+
+
+def _files_match_remote(cfg, sha, files):
+    """Download each file at `sha` and compare with the on-disk copy.
+    Returns (all_match, checked, mismatches)."""
+    import hashlib
+    all_match, checked, mismatches = True, 0, []
+    for path in files:
+        fp = os.path.join(BASE, path)
+        if not os.path.isfile(fp):
+            all_match = False
+            mismatches.append(path + " (missing locally)")
+            continue
+        remote = github_raw(cfg, path, sha)
+        if remote is None:
+            all_match = False
+            mismatches.append(path + " (download failed)")
+            continue
+        checked += 1
+        if hashlib.sha256(remote.encode("utf-8")).hexdigest() != hashlib.sha256(
+                open(fp, "rb").read()).hexdigest():
+            all_match = False
+            mismatches.append(path)
+    return all_match, checked, mismatches
+
+
 def github_head(cfg, branch="redesign"):
     api = "https://api.github.com/repos/%s/commits/%s" % (cfg["github_repo"], branch)
     headers = {"Accept": "application/vnd.github+json",
@@ -298,6 +371,24 @@ def check_integrity(cfg, pull=True):
         local = git_head()
         dirty = git_status_porcelain()
 
+    if dirty and remote:
+        # git may be unwritable here (PA web workers run as a different uid
+        # than the console that cloned the repo). If every dirty tracked
+        # file already matches the remote commit on disk, the deploy is
+        # fine - verify via raw download (uid-agnostic) and report ok.
+        try:
+            dirty_paths = [l[3:].strip() for l in dirty
+                           if not l.startswith("??") and l[3:].strip()]
+            ok_all, checked, mism = _files_match_remote(cfg, remote, dirty_paths)
+            if ok_all:
+                _log("integrity_remote_verified",
+                     "tree vs git HEAD differs but %d/%d changed file(s) match GitHub %s - deploy OK"
+                     % (checked, checked, remote[:10]))
+                return True, "ok (remote-verified)"
+            if mism:
+                return False, "mismatch vs GitHub: %s" % ", ".join(mism[:5])
+        except Exception as e:
+            _log("integrity_verify_error", str(e)[:200])
     if dirty:
         _log("integrity_dirty_tree",
              "deployed tree has %d uncommitted change(s) after pull: %s"
